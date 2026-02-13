@@ -1,52 +1,132 @@
-from framework import Agent, Node, GoalNode
+import os
+import json
+from typing import Annotated, TypedDict, List, Union
+from typing_extensions import Required
+from dotenv import load_dotenv
+from langchain_groq import ChatGroq
 
-# Define the Meta-Agent
-class MetaAgent(Agent):
-    def __init__(self):
-        super().__init__(name="Meta-Agent", goal="Triage GitHub issues and suggest fixes")
+load_dotenv()
+from langgraph.graph import StateGraph, END
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from pydantic import BaseModel, Field
 
-    def build_graph(self):
-        # 1. Goal: Understand what the user/repo needs
-        goal_node = GoalNode("Read latest issue and categorize it")
-        
-        # 2. Triage Node: Analyze the issue text
-        def triage_logic(issue_text):
-            print(f"--- Triaging: {issue_text} ---")
-            if "error" in issue_text.lower() or "bug" in issue_text.lower():
-                return {"category": "Bug", "severity": "High"}
-            return {"category": "Feature Request", "severity": "Low"}
+# --- State Definition ---
+class AgentState(TypedDict):
+    issue_text: Required[str]
+    category: str
+    severity: str
+    reasoning: str
+    relevant_files: List[str]
+    is_valid: bool
+    rejection_reason: str
+    suggested_action: str
 
-        triage_node = Node(
-            name="triage_issue",
-            description="Analyzes the issue text",
-            input_keys=["issue_text"],
-            output_keys=["category", "severity"],
-            action=triage_logic
+# --- LLM Response Schemas ---
+class TriageResponse(BaseModel):
+    category: str = Field(description="Bug, Feature, Docs, Spam, or Ambiguous")
+    severity: str = Field(description="High, Medium, Low, or N/A")
+    reasoning: str = Field(description="Explanation of the categorization")
+    is_valid: bool = Field(description="True if it's a real actionable issue")
+    rejection_reason: str = Field(description="Reason for rejection if is_valid is false")
+
+class ResearchResponse(BaseModel):
+    relevant_files: List[str] = Field(description="List of files or folders needing attention")
+    suggested_action: str = Field(description="Technical advice or draft fix text")
+
+# --- Meta-Agent Class ---
+class ProfessionalMetaAgent:
+    def __init__(self, api_key: str):
+        self.llm = ChatGroq(
+            api_key=api_key,
+            model_name="llama-3.1-8b-instant",
+            temperature=0,
         )
+        self.graph = self._build_graph()
 
-        # 3. Researcher Node: Scan the codebase
-        def research_logic(category):
-            print(f"--- Researching: {category} ---")
-            files = ["core/runtime.py", "framework/agent.py"] if category == "Bug" else ["docs/roadmap.md"]
-            return {"relevant_files": files}
+    def _build_graph(self):
+        workflow = StateGraph(AgentState)
 
-        researcher_node = Node(
-            name="find_relevant_code",
-            description="Finds relevant code",
-            input_keys=["category"],
-            output_keys=["relevant_files"],
-            action=research_logic
+        # 1. Triage Node (Handles edge cases like Spam, Empty, Huge Logs)
+        def triage_node(state: AgentState):
+            prompt = (
+                "You are an Elite Open Source Maintainer for Aden Hive. "
+                "Analyze the incoming Issue. Handle these edge cases:\n"
+                "- Empty/Vague (e.g., 'not working'): Mark as Ambiguous.\n"
+                "- Spam/Promo: Mark as Invalid.\n"
+                "- Massive Stack Trace: Extract the core failure point.\n"
+                "- Duplicate symptoms: Note them in reasoning.\n"
+                "Issue Text: " + state["issue_text"]
+            )
+            structured_llm = self.llm.with_structured_output(TriageResponse)
+            response = structured_llm.invoke([SystemMessage(content=prompt)])
+            
+            return {
+                "category": response.category,
+                "severity": response.severity,
+                "reasoning": response.reasoning,
+                "is_valid": response.is_valid,
+                "rejection_reason": response.rejection_reason
+            }
+
+        # 2. Research Node (Only runs if valid)
+        def research_node(state: AgentState):
+            if not state["is_valid"]:
+                return {"relevant_files": [], "suggested_action": state["rejection_reason"]}
+            
+            prompt = (
+                f"Analyze the repository structure based on this triaged issue.\n"
+                f"Category: {state['category']}\n"
+                f"Reasoning: {state['reasoning']}\n"
+                "Recommend specific files and provide a technical draft fix."
+            )
+            structured_llm = self.llm.with_structured_output(ResearchResponse)
+            response = structured_llm.invoke([SystemMessage(content=prompt)])
+            
+            return {
+                "relevant_files": response.relevant_files,
+                "suggested_action": response.suggested_action
+            }
+
+        # Logic for conditional edges
+        def should_continue(state: AgentState):
+            if not state["is_valid"]:
+                return "end"
+            return "continue"
+
+        # Build Graph
+        workflow.add_node("triage", triage_node)
+        workflow.add_node("research", research_node)
+
+        workflow.set_entry_point("triage")
+        workflow.add_conditional_edges(
+            "triage",
+            should_continue,
+            {
+                "continue": "research",
+                "end": END
+            }
         )
+        workflow.add_edge("research", END)
 
-        # Connect them
-        goal_node.connect_to(triage_node)
-        triage_node.connect_to(researcher_node)
+        return workflow.compile()
 
-        return goal_node
+    def run(self, issue_text: str):
+        inputs = {"issue_text": issue_text}
+        return self.graph.invoke(inputs)
 
+# --- Execution ---
 if __name__ == "__main__":
-    agent = MetaAgent()
-    # Mocking a run
-    sample_issue = "I found a connection error in the core runtime."
-    result = agent.run({"issue_text": sample_issue})
-    print(f"\nFINAL OUTPUT: {result}")
+    print("--- Starting Meta-Agent ---")
+    API_KEY = os.getenv("GROQ_API_KEY", "YOUR_GROQ_API_KEY_HERE")
+    
+    agent = ProfessionalMetaAgent(API_KEY)
+    
+    # Example Edge Case: Empty/Vague Issue
+    print("\n--- TEST 1: Ambiguous Issue ---")
+    res1 = agent.run("it broken help")
+    print(json.dumps(res1, indent=2))
+
+    # Example: Real Technical Issue
+    print("\n--- TEST 2: Real Bug ---")
+    res2 = agent.run("I get a FileNotFoundError when running setup_mcp.sh in Windows CMD.")
+    print(json.dumps(res2, indent=2))
